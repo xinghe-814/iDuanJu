@@ -693,7 +693,12 @@ fun DanmakuOverlay(
         val badgeGapPx = with(density) { 4.dp.toPx() }
         val laneH = fontSp * 1.55f
         val availableH = (maxHeight - laneTop).value.coerceAtLeast(0f)
-        val subtitleGuard = if (avoidSubtitle) maxOf(maxHeight.value * 0.18f, 72f) else 0f
+        // Y6: reserve room for the subtitle block, not just ~2 lines. Bottom padding is 8% of
+        // the height and one line is ~4.9% (landscape, the worst case after the Y4 min-dimension
+        // sizing); 8% + 3 lines ≈ 23%, so 25% covers a 3-line subtitle (the Y6 cap in
+        // PlayerSurface) with a little margin. The 72f floor keeps the guard usable on short
+        // landscape views, where 25% of the height alone would be too small.
+        val subtitleGuard = if (avoidSubtitle) maxOf(maxHeight.value * 0.25f, 72f) else 0f
         val baseBottom = minOf(bottomLimit.value, maxHeight.value * 0.08f)
         val bottomReserve = if (avoidSubtitle) maxOf(subtitleGuard, baseBottom) else baseBottom
         val usableH = (availableH - bottomReserve).coerceAtLeast(laneH)

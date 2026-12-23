@@ -289,6 +289,11 @@ object PlayerPrefs {
     fun setSubtitleEnabled(ctx: Context, on: Boolean) = prefs(ctx).edit().putBoolean("subtitle_enabled", on).apply()
     fun getSubtitleLang(ctx: Context): String? = prefs(ctx).getString("subtitle_lang", null)?.takeIf { it.isNotBlank() }
     fun setSubtitleLang(ctx: Context, lang: String?) = prefs(ctx).edit().putString("subtitle_lang", lang?.takeIf { it.isNotBlank() }).apply()
+    /** Y4: subtitle text-size step, persisted. 0 = 小, 1 = 默认, 2 = 大 (×0.85 / ×1.0 / ×1.15).
+     * Read by [PlayerSurface] when sizing the SubtitleView; no settings UI wires it yet, so the
+     * default step applies until a subtitle-size row is added to the player settings panel. */
+    fun getSubtitleSizeStep(ctx: Context): Int = prefs(ctx).getInt("subtitle_size_step", 1).coerceIn(0, 2)
+    fun setSubtitleSizeStep(ctx: Context, step: Int) = prefs(ctx).edit().putInt("subtitle_size_step", step.coerceIn(0, 2)).apply()
     fun getAmbientMode(ctx: Context): Boolean = getAmbientLevel(ctx) > 0
     fun setAmbientMode(ctx: Context, on: Boolean) = setAmbientLevel(ctx, if (on) 2 else 0)
 }

@@ -385,7 +385,7 @@ internal object PlayerSources {
     fun create(context: Context, p: Playable, mediaId: String? = null, longVideo: Boolean = false): MediaSource {
         val uri = if (p.uri.startsWith("/")) Uri.fromFile(File(p.uri)) else Uri.parse(p.uri)
         val kind = p.kind ?: if (p.hls) MediaKind.Hls else null
-        val subs = p.subtitles.mapNotNull(::subtitle)
+        val subs = p.subtitles.mapIndexedNotNull { i, s -> subtitle(s, i) }
         val defaultSub = bestSubtitleIndex(subs)
         val item = MediaItem.Builder().setUri(uri)
             .apply {
@@ -401,7 +401,13 @@ internal object PlayerSources {
             .setLoadErrorHandlingPolicy(errorPolicy).createMediaSource(item)
     }
 
-    private fun subtitle(s: HGSubtitle): MediaItem.SubtitleConfiguration? {
+    /** Y1: the subtitle track id must be unique within the MediaItem — ExoPlayer's track
+     * selector / override matching keys tracks by id, so two tracks sharing one id are
+     * ambiguous. The old id was only `url.hashCode()` (32-bit, colliding by construction,
+     * and identical for the same URL in two languages). The new id combines the track index,
+     * the language tag and the full md5 of the URL (reusing [EpisodeCache.md5]); two entries
+     * can only share it if they are the same track twice. */
+    private fun subtitle(s: HGSubtitle, index: Int): MediaItem.SubtitleConfiguration? {
         // P4: a subtitle URL is a fetch channel like a stream URL, so it goes through the same
         // SSRF guard (https-only, 443, no userinfo, no private IP / private DNS resolution).
         // A rejected track is dropped and logged, like an invalid stream address: the other
@@ -417,8 +423,9 @@ internal object PlayerSources {
             android.util.Log.w("IDJ", "丢弃未知格式的字幕 format=${s.format} url=${url.take(120)} name=${s.name} lang=${s.language}")
             return null
         }
+        val lang = s.language?.takeIf { it.isNotBlank() }.orEmpty()
         return MediaItem.SubtitleConfiguration.Builder(Uri.parse(url)).setMimeType(mime).setLabel(s.name.ifBlank { null })
-            .setLanguage(s.language?.ifBlank { null }).setId("ext:" + url.hashCode()).build()
+            .setLanguage(s.language?.ifBlank { null }).setId("ext:$index:$lang:${EpisodeCache.md5(url)}").build()
     }
 }
 
