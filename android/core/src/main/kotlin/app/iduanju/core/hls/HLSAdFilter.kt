@@ -11,7 +11,9 @@ import java.net.URI
  *    duration far off the main content's (×0.5 / ×2.0). Foreign host/dir alone is only a weak signal — a legit
  *    intro/outro/chapter block on another directory or a failover CDN must not be dropped.
  * 3. when the main content is AES-128, a `METHOD=NONE` block of 8–30 s;
- * 4. segment URIs repeated within the episode (< 25 % of duration).
+ * 4. segment URIs repeated within the episode (< 25 % of duration): only the 2nd and later
+ *    occurrences are dropped, the first is kept — unless the URI carries an ad signature,
+ *    in which case all occurrences are dropped as a repeated ad insertion.
  * Safety: never removes more than 40 % of the playlist's duration; master playlists pass through.
  */
 object HLSAdFilter {
@@ -119,7 +121,17 @@ object HLSAdFilter {
         }
         val seen = LinkedHashMap<String, MutableList<Int>>()
         for (i in all) seen.getOrPut(segs[i].url?.toString() ?: segs[i].uri) { ArrayList() }.add(i)
-        val repeated = seen.values.filter { it.size > 1 }.flatten()
+        // Rule 4 (F11): a repeated URI is not by itself proof of an ad — the same segment
+        // may legitimately recur in one episode (live-to-VOD sliding-window overlap, a
+        // static black-field filler, a bumper shared by intro/outro). Keep the first
+        // occurrence and drop only the 2nd and later ones. Exception: a repeat whose URI
+        // carries an ad signature (e.g. promo.ts) is a repeated ad insertion, not legit
+        // reuse — all its occurrences are still dropped (see repeatedSegments).
+        val repeated = ArrayList<Int>()
+        for ((uri, idxs) in seen) {
+            if (idxs.size <= 1) continue
+            if (looksLikeAd(uri)) repeated.addAll(idxs) else repeated.addAll(idxs.drop(1))
+        }
         if (repeated.isNotEmpty()) {
             val rd = repeated.sumOf { segs[it].duration }
             if (rd < total * 0.25) { drop.addAll(repeated); reasons.add("repeated×${repeated.size}") }
