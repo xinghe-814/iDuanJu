@@ -444,7 +444,7 @@ class PluginVideo(val inst: PluginInstance, private val extraDomains: List<Strin
             if (isBlockedPublicUrl(u)) {
                 inst.host.log("✕ 丢弃非公网 HTTPS 的流地址 ${host ?: u.take(40)}"); return@mapIndexedNotNull null
             }
-            val fmt = st.optString("format").ifEmpty { if (u.contains(".m3u8")) "hls" else "mp4" }
+            val fmt = st.optString("format").lowercase().ifEmpty { if (isM3u8Url(u)) "hls" else "mp4" }
             var key = PluginOut.s(st.opt("key"), 64)
             var inlineManifest: String? = null
             // P7: a hls.keys entry that does not decode to exactly 16 bytes is unusable; remember it
@@ -504,7 +504,7 @@ class PluginVideo(val inst: PluginInstance, private val extraDomains: List<Strin
         val danmakuRaw = PluginOut.url(o.opt("danmaku"))
         val danmaku = danmakuRaw.takeIf { it.isNotEmpty() && !isBlockedPublicUrl(it) }
         if (danmakuRaw.isNotEmpty() && danmaku == null) inst.host.log("✕ 丢弃非公网 HTTPS 的弹幕地址 ${danmakuRaw.take(60)}")
-        return HGResolvedVideo(ep.vid, first.url, streams = streams, expiresAt = o.optLong("expiresAt"),
+        return HGResolvedVideo(ep.vid, first.url, streams = streams, expiresAt = normalizeExpiresAt(o.optLong("expiresAt")),
             danmaku = danmaku)
     }
 
@@ -632,6 +632,27 @@ class PluginVideo(val inst: PluginInstance, private val extraDomains: List<Strin
             if (key.isEmpty() || key.length % 2 != 0) return false
             if (!key.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }) return false
             return key.length / 2 == 16
+        }
+
+        /** F4: plugin `expiresAt` arrives with no agreed unit — seconds or milliseconds. Normalize
+         * to epoch milliseconds at parse time so readers can compare against
+         * `System.currentTimeMillis()`; 0 / missing stays 0 (never expires). Values below 1e12
+         * (seconds until year 33658) are treated as seconds and multiplied by 1000. The Hongguo
+         * path keeps seconds and compares in seconds (HGClientResolve.kt:53); plugin values are
+         * normalized here instead, so both sides agree on what `expiresAt` means after parsing. */
+        internal fun normalizeExpiresAt(raw: Long): Long = when {
+            raw <= 0 -> 0
+            raw < 1_000_000_000_000L -> raw * 1000
+            else -> raw
+        }
+
+        /** F7: `.m3u8` must be judged on the last path segment's extension, not a substring of the
+         * whole URL — a query like `?x=.m3u8`, a fragment like `#…m3u8`, or a path segment like
+         * `/m3u8-files/` must not make a plain MP4 stream HLS. */
+        internal fun isM3u8Url(u: String): Boolean {
+            val path = u.substringBefore('?').substringBefore('#')
+            val last = path.substringAfterLast('/')
+            return last.substringAfterLast('.', "").equals("m3u8", ignoreCase = true)
         }
 
         internal fun parseBlocks(

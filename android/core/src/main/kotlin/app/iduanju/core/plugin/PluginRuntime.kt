@@ -258,7 +258,15 @@ class PluginInstance(
                 } finally { host.endCall() }
             }
         } catch (e: PluginException) {
-            if (countWatchdog) onOutcome?.invoke(e)
+            // F9 (option b): a timeout that fired while the call was blocked waiting for the user
+            // to complete interactive/CF verification is the user's slowness, not the plugin's —
+            // do not report it to the watchdog, so it cannot count toward the 3-strike
+            // auto-disable. The E_TIMEOUT itself is still thrown to the caller; only the
+            // counting is skipped. (Lengthening the outer timeout instead would mean reworking
+            // run()'s fixed Future.get deadline and risks unbounded waits; iOS avoids this
+            // entirely because its script timeout excludes host calls.)
+            val verificationTimeout = e.code == "E_TIMEOUT" && host.verificationWaitedThisCall
+            if (countWatchdog && !verificationTimeout) onOutcome?.invoke(e)
             throw e
         }
         if (countWatchdog) onOutcome?.invoke(null)

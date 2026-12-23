@@ -37,7 +37,7 @@ import javax.crypto.spec.SecretKeySpec
  * Host side of idj1 (iOS PluginHostContext + PluginNet + PluginHTML + PluginCrypto), engine-agnostic:
  * the JS engine calls `__host(name, argsJSON)` → [handle] → JSON string (or throws [PluginException]).
  * Network: allow-listed domains only, http/https on 80/443, no IP literals / private ranges, every redirect hop checked,
- * cookies from the plugin's own jar, ≤60 requests per call, ≤120 per minute, ≤20 MB bodies.
+ * cookies from the plugin's own jar, ≤60 requests per call, ≤360 per minute, ≤20 MB bodies.
  */
 class PluginHost(
     val manifest: PluginManifest,
@@ -130,6 +130,14 @@ class PluginHost(
      * calling IO thread (blocks, like [onVerifyRequired]).
      */
     @Volatile var onCfAutoSolve: ((String) -> Boolean)? = null
+    /**
+     * True when the current call (see [beginCall]) has blocked waiting for the user to finish an
+     * interactive verification ([onVerifyRequired]) or a hidden-WebView auto-solve ([onCfAutoSolve]).
+     * F9: an outer E_TIMEOUT that fires during such a wait is the user's slowness, not the plugin's,
+     * so [PluginInstance.call] must not count it toward the auto-disable watchdog. Reset by
+     * [beginCall]; only the interactive hooks set it (a plain fetch via [onCfFetch] is not a wait).
+     */
+    @Volatile var verificationWaitedThisCall = false
     /**
      * Optional hidden-WebView fetch hook (iOS `PluginCF.fetchBlocking`): fetches [url] through the
      * already-solved hidden WebView (same TLS/JS fingerprint that passed the challenge) and returns
@@ -309,7 +317,7 @@ class PluginHost(
         if (parsed.isNotEmpty()) jar.saveFromResponse(url, parsed)
     }
 
-    fun beginCall() { requestsThisCall = 0 }
+    fun beginCall() { requestsThisCall = 0; verificationWaitedThisCall = false }
     fun endCall() { synchronized(html) { html.clear(); nextNode = 1 } }
 
     private fun perm(m: String) = PluginException("E_PERMISSION", m)
@@ -549,7 +557,11 @@ class PluginHost(
                 else -> body = secretsIn(b.toString()).toByteArray()
             }
         }
-        val timeout = (a.optInt("timeout", 20_000) / 1000L).coerceIn(1, 60)
+        // F10: the outer PluginInstance.call budget is 30 s, so an inner OkHttp timeout above
+        // 30 s could never be reached (the outer E_TIMEOUT fires first and counts toward the
+        // watchdog). Cap here to match the outer budget; iOS keeps 60 s only because its script
+        // timeout excludes host calls (STV/Plugins/PluginRuntime.swift:459).
+        val timeout = (a.optInt("timeout", 20_000) / 1000L).coerceIn(1, 30)
         val follow = a.optString("redirect", "follow") != "manual"
         val direct = if (a.has("direct") && !a.isNull("direct")) a.optBoolean("direct", false) else manifest.prefersDirect
         val extraCookies = sanitizeCookieMap(a.optJSONObject("cookies"))
@@ -597,6 +609,7 @@ class PluginHost(
                     if (!cfInteractiveTried && handler != null) {
                         cfInteractiveTried = true
                         log("⚠ ${url.host} 触发站点验证，等待用户完成验证")
+                        verificationWaitedThisCall = true // F9: this wait is the user's, not the plugin's
                         if (handler(url.toString())) {
                             headers.keys.removeAll { it.equals("user-agent", ignoreCase = true) }
                             headers["User-Agent"] = learnedUA ?: DEFAULT_UA
@@ -613,6 +626,7 @@ class PluginHost(
                         val solver = onCfAutoSolve
                         if (solver != null) {
                             log("☁︎ ${url.host} 需要 Cloudflare 验证，后台验证中…")
+                            verificationWaitedThisCall = true // F9: see onVerifyRequired above
                             if (solver(url.toString())) {
                                 cfSolvedOk = true
                                 headers.keys.removeAll { it.equals("user-agent", ignoreCase = true) }
@@ -635,6 +649,7 @@ class PluginHost(
                         val handler = onVerifyRequired
                         if (handler != null) {
                             log("⚠ ${url.host} 触发站点验证，等待用户完成验证")
+                            verificationWaitedThisCall = true // F9: this wait is the user's, not the plugin's
                             if (handler(url.toString())) {
                                 headers.keys.removeAll { it.equals("user-agent", ignoreCase = true) }
                                 headers["User-Agent"] = learnedUA ?: DEFAULT_UA
@@ -649,13 +664,41 @@ class PluginHost(
             val o = JSONObject().put("status", status).put("url", url.toString()).put("headers", JSONObject(hdrs))
             o.put("body", when {
                 text == null -> Base64Codec.encode(data)
-                respType == "json" -> try { JSONTokener(text).nextValue() } catch (_: Exception) { JSONObject.NULL }
+                // F12: invalid JSON is a parse failure, not an empty result. Returning null here
+                // made a 200 + HTML error page look like a successful empty response.
+                // NOTE: JSONTokener.nextValue() alone is NOT a validity check — it is lenient and
+                // parses any bare token (e.g. an HTML page) as a plain String instead of throwing.
+                // So also require the body to start with a real JSON value and to be fully consumed.
+                respType == "json" -> parseJsonBody(text)
                 else -> text
             })
             return o
         }
         } finally {
             pendingExtraCookies.remove()
+        }
+    }
+
+    /**
+     * F12: strict JSON body parse for `responseType: "json"`. [JSONTokener.nextValue] alone is
+     * lenient (a bare token such as an HTML error page parses as a String instead of throwing),
+     * so require the body to start with a real JSON value (`{`, `[`, `"`, digit, `-`, `true`,
+     * `false`, `null`) and to be fully consumed; anything else is E_PARSE, never a null body.
+     */
+    private fun parseJsonBody(text: String): Any? {
+        try {
+            val first = text.trimStart().firstOrNull()
+            if (first == null || first !in "{[\"0123456789-tfn") {
+                throw PluginException("E_PARSE", "响应不是合法 JSON")
+            }
+            val tokener = JSONTokener(text)
+            val value = tokener.nextValue()
+            if (tokener.nextClean() != '\u0000') throw PluginException("E_PARSE", "响应不是合法 JSON")
+            return value
+        } catch (e: PluginException) {
+            throw e
+        } catch (_: Exception) {
+            throw PluginException("E_PARSE", "响应不是合法 JSON")
         }
     }
 
