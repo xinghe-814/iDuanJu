@@ -132,4 +132,48 @@ class NetGuardMappedIpTest {
         NetGuard.resolverOverride = { listOf("::ffff:10.0.0.1") }
         assertTrue(NetGuard.resolvesToBlocked("p3p6-dns-mapped.example"))
     }
+
+    // ---- Y15：240.0.0.0/4（含 255.255.255.255）与文档网段必须拦截。
+    @Test fun reserved240Slash4IsBlocked() {
+        assertTrue(NetGuard.isBlockedIP("240.0.0.1"))
+        assertTrue(NetGuard.isBlockedIP("240.1.2.3"))
+        assertTrue(NetGuard.isBlockedIP("255.255.255.255")) // 有限广播
+        assertTrue(NetGuard.isBlockedIP("255.0.0.1"))
+    }
+
+    @Test fun documentationRangesAreBlocked() {
+        assertTrue(NetGuard.isBlockedIP("192.0.2.1")) // TEST-NET-1
+        assertTrue(NetGuard.isBlockedIP("192.0.2.200"))
+        assertTrue(NetGuard.isBlockedIP("198.51.100.1")) // TEST-NET-2
+        assertTrue(NetGuard.isBlockedIP("203.0.113.1")) // TEST-NET-3
+        assertTrue(NetGuard.isBlockedIP("203.0.113.255"))
+    }
+
+    @Test fun documentationRangeBoundariesAreAllowed() {
+        // 网段之外一格即公网，不应误伤。
+        assertFalse(NetGuard.isBlockedIP("192.0.3.1"))
+        assertFalse(NetGuard.isBlockedIP("198.51.101.1"))
+        assertFalse(NetGuard.isBlockedIP("203.0.114.1"))
+    }
+
+    @Test fun benchmarkRange198_18IsDeliberatelyAllowed() {
+        // Y15：198.18.0.0/15 有意不拦截——Clash / sing-box 的 Fake-IP 常返回 198.18.x.x，
+        // 拦截会误伤走代理的用户。
+        assertFalse(NetGuard.isBlockedIP("198.18.0.1"))
+        assertFalse(NetGuard.isBlockedIP("198.18.10.20"))
+        assertFalse(NetGuard.isBlockedIP("198.19.255.255"))
+    }
+
+    @Test fun ipv6DocumentationRangeIsBlocked() {
+        assertTrue(NetGuard.isBlockedIP("2001:db8::1")) // RFC 3849
+        assertTrue(NetGuard.isBlockedIP("2001:db8:85a3::8a2e:370:7334"))
+        assertFalse(NetGuard.isBlockedIP("2001:db9::1")) // 网段之外
+    }
+
+    @Test fun mappedDocumentationAndReservedAreBlocked() {
+        assertTrue(NetGuard.isBlockedIP("::ffff:192.0.2.1"))
+        assertTrue(NetGuard.isBlockedIP("::ffff:240.0.0.1"))
+        assertTrue(NetGuard.isBlockedIP("::ffff:255.255.255.255"))
+        assertFalse(NetGuard.isBlockedIP("::ffff:198.18.0.1")) // 映射的 198.18 同样有意放行
+    }
 }
