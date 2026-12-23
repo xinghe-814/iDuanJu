@@ -7,7 +7,21 @@ import java.net.InetAddress
 /** Plugin network guard (iOS NetGuard): no IP literals, nothing resolving to loopback/private ranges. */
 object NetGuard {
     @Volatile var resolverOverride: ((String) -> List<String>)? = null
-    private val cache = HashMap<String, Pair<Long, Boolean>>()
+
+    /**
+     * Y11：DNS 拦截缓存改用带容量上限的 LRU（访问顺序 LinkedHashMap，超 1024 条淘汰最久未用），
+     * 并在每次写入时顺带清掉已过期（> 5 分钟）条目，避免过期条目占满容量。
+     * 只缓存“未拦截”结果这一行为保留：拦截结果不缓存（DNS 瞬时故障恢复后可重试，见 P6）。
+     */
+    internal const val CACHE_MAX_SIZE = 1024
+    internal const val CACHE_TTL_MS = 300_000L
+    private val cache = object : LinkedHashMap<String, Pair<Long, Boolean>>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Pair<Long, Boolean>>): Boolean =
+            size > CACHE_MAX_SIZE
+    }
+
+    /** 仅供测试：当前缓存条目数。 */
+    internal val cacheSizeForTest: Int get() = synchronized(cache) { cache.size }
 
     fun isIPLiteral(host: String): Boolean {
         val h = host.trim('[', ']')
@@ -38,10 +52,22 @@ object NetGuard {
             if (b[0] == 127 || b[0] == 10 || (b[0] == 172 && b[1] in 16..31) || (b[0] == 192 && b[1] == 168)) return true // loopback / 私网
             if (b[0] == 169 && b[1] == 254) return true // link-local
             if (b[0] in 224..239) return true // multicast
+            if (b[0] in 240..255) return true // 240.0.0.0/4 保留段 + 255.255.255.255 有限广播（Y15）
             if (b[0] == 100 && b[1] in 64..127) return true // CGNAT
             if (b[0] == 0) return true
+            // 文档网段（RFC 5737，不可路由）：192.0.2.0/24、198.51.100.0/24、203.0.113.0/24（Y15）
+            if ((b[0] == 192 && b[1] == 0 && b[2] == 2) ||
+                (b[0] == 198 && b[1] == 51 && b[2] == 100) ||
+                (b[0] == 203 && b[1] == 0 && b[2] == 113)) return true
+            // 198.18.0.0/15（基准测试网段，RFC 2544）有意不拦截：Clash / sing-box 等代理的
+            // Fake-IP 常返回 198.18.x.x，拦截它会误伤走代理的用户；见 resolvesToBlocked 的注释（Y15）。
         }
-        if (a is Inet6Address) { val b0 = a.address[0].toInt() and 0xfe; if (b0 == 0xfc) return true } // ULA
+        if (a is Inet6Address) {
+            val raw = a.address
+            if ((raw[0].toInt() and 0xfe) == 0xfc) return true // ULA
+            // IPv6 文档网段 2001:db8::/32（RFC 3849，不可路由；Y15）
+            if (raw[0] == 0x20.toByte() && raw[1] == 0x01.toByte() && raw[2] == 0x0d.toByte() && raw[3] == 0xb8.toByte()) return true
+        }
         return false
     }
 
@@ -67,7 +93,7 @@ object NetGuard {
     fun resolvesToBlocked(host: String): Boolean {
         val h = host.lowercase()
         if (h == "localhost" || h.endsWith(".localhost") || h.endsWith(".local")) return true
-        synchronized(cache) { cache[h]?.let { (t, v) -> if (!v && System.currentTimeMillis() - t < 300_000) return false } }
+        synchronized(cache) { cache[h]?.let { (t, v) -> if (!v && System.currentTimeMillis() - t < CACHE_TTL_MS) return false } }
         // DNS 查询失败（getAllByName / resolverOverride 抛错）或解析结果为空时 fail-closed：
         // 查不到 ≠ 安全，返回 true（拦截），调用方丢弃该流；不缓存，瞬时故障恢复后可重试。
         val addrs = try {
@@ -81,7 +107,12 @@ object NetGuard {
         // do not block the whole host for the companion Fake-IPv6 when an allowed address is present.
         val blocked = addrs.any { isBlockedIP(it) && !(hasAllowed && isIPv6ULA(it)) }
         if (!blocked) {
-            synchronized(cache) { cache[h] = System.currentTimeMillis() to false }
+            synchronized(cache) {
+                // Y11：写入时顺带清掉已过期条目，避免过期条目占满 LRU 容量。
+                val now = System.currentTimeMillis()
+                cache.entries.removeIf { now - it.value.first >= CACHE_TTL_MS }
+                cache[h] = now to false
+            }
         }
         return blocked
     }
