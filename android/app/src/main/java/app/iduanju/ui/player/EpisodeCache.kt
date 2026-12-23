@@ -242,7 +242,7 @@ object EpisodeCache {
         val id = md5(f.name)
         val urls = listOfNotNull(s.url, s.backupURL?.takeIf { it.isNotBlank() && it != s.url })
         CencStore.open(id, urls) {
-            CencFile(id, urls, mapOf("User-Agent" to "com.phoenix.read/73932"), s.key, f) { file ->
+            CencFile(id, urls, mapOf("User-Agent" to "com.phoenix.read/73932"), s.key, f, lan = s.lan) { file ->
                 disk[safeName(vid)] = file
                 ready[vid] = Stamped(Playable(file.absolutePath, s.quality, s.codec, true, subtitles = s.subtitles))
                 trim(file)
@@ -298,8 +298,8 @@ object EpisodeCache {
         val ctx = IdjApp.instance
         when {
             p.live || p.uri.startsWith("$CENC_SCHEME://") -> Unit
-            p.hls && p.uri.startsWith("/") -> firstSegments(p.uri).forEach { MediaHeadCache.warm(ctx, it, p.headers, 0L) }
-            p.kind == MediaKind.Progressive -> MediaHeadCache.warm(ctx, p.uri, p.headers, WARM_BYTES)
+            p.hls && p.uri.startsWith("/") -> firstSegments(p.uri).forEach { MediaHeadCache.warm(ctx, it, p.headers, 0L, p.lan) }
+            p.kind == MediaKind.Progressive -> MediaHeadCache.warm(ctx, p.uri, p.headers, WARM_BYTES, p.lan)
         }
     }
 

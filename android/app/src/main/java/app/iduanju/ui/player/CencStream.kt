@@ -65,6 +65,9 @@ internal class CencFile(
     private val headers: Map<String, String>,
     private val keyHex: String,
     val target: File,
+    /** May the stream addresses lead into the local network (P2: plugin streams pass false, so a 30x to a
+     * private address is refused by the guarded client instead of being followed here). */
+    private val lan: Boolean = true,
     private val onComplete: (File) -> Unit,
 ) {
     private class Http(val code: Int) : IOException("媒体 HTTP $code")
@@ -236,7 +239,7 @@ internal class CencFile(
         val all = urls
         val req = Request.Builder().url(all[urlIndex.coerceIn(0, all.lastIndex)]).header("Range", range).header("Accept-Encoding", "identity")
             .apply { headers.forEach { (k, v) -> header(k, v) } }.build()
-        val call = PlayerHttp.client.newCall(req)
+        val call = PlayerHttp.client(lan).newCall(req)
         activeCall = call
         val resp = try { call.execute() } finally { if (activeCall === call) activeCall = null }
         if (!resp.isSuccessful) { resp.close(); throw Http(resp.code) }

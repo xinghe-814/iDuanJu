@@ -260,12 +260,14 @@ internal object MediaHeadCache {
         return cache
     }
 
-    /** Fetches [bytes] of [url] (all of it when 0); failures only mean no warm start. */
-    suspend fun warm(context: Context, url: String, headers: Map<String, String>, bytes: Long) {
+    /** Fetches [bytes] of [url] (all of it when 0); failures only mean no warm start. [lan] must match the
+     * stream's own flag: a plugin stream (lan=false) is warmed through the guarded client too, or a 30x
+     * to a private address would still be followed here (P2). */
+    suspend fun warm(context: Context, url: String, headers: Map<String, String>, bytes: Long, lan: Boolean = true) {
         if (!url.startsWith("http", true)) return
         val c = get() ?: return
         val spec = DataSpec.Builder().setUri(url).apply { if (bytes > 0) setPosition(0).setLength(bytes) }.build()
-        val source = CacheDataSource.Factory().setCache(c).setUpstreamDataSourceFactory(PlayerSources.http(headers)).createDataSource()
+        val source = CacheDataSource.Factory().setCache(c).setUpstreamDataSourceFactory(PlayerSources.http(headers, lan)).createDataSource()
         try {
             runInterruptible(Dispatchers.IO) { CacheWriter(source, spec, null, null).cache() }
         } catch (e: kotlinx.coroutines.CancellationException) { throw e
