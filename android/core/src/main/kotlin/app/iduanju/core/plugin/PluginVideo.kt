@@ -418,6 +418,18 @@ class PluginVideo(val inst: PluginInstance, private val extraDomains: List<Strin
         onCheckHost: ((String) -> Boolean)? = null,
     ): List<HGDetailBlock> = Companion.parseBlocks(raw, media, pid, learnedUA, skipDns, log, onCheckHost)
 
+    /** P5: the same public-HTTPS-443 SSRF guard as stream URLs, shared by the danmaku address
+     * below. An address fails when it is not plain `https` on port 443, carries userinfo, is (or
+     * resolves to) a non-public IP, or cannot be parsed at all. */
+    private fun isBlockedPublicUrl(u: String): Boolean {
+        val url = runCatching { java.net.URI(u) }.getOrNull(); val host = url?.host
+        return when {
+            url == null || host == null || url.scheme != "https" || url.rawUserInfo != null || (url.port != -1 && url.port != 443) -> true
+            NetGuard.isIPLiteral(host) -> NetGuard.isBlockedIP(host.trim('[', ']'))
+            else -> inst.host.fixture == null && NetGuard.resolvesToBlocked(host)
+        }
+    }
+
     fun resolve(ep: HGEpisode): HGResolvedVideo {
         val (_, sidRaw, eid) = parseEp(ep.vid)
             ?: parseSid(ep.vid)?.let { (p, s) -> Triple(p, s, s) }
@@ -429,17 +441,15 @@ class PluginVideo(val inst: PluginInstance, private val extraDomains: List<Strin
             // Session-authorized playback URLs: allow any public HTTPS-443 CDN host (including public
             // IP-literal nodes with valid IP TLS certs) while enforcing strict scheme/port/credential/
             // non-private-IP/public-DNS SSRF guards.
-            val blocked = when {
-                url == null || host == null || url.scheme != "https" || url.rawUserInfo != null || (url.port != -1 && url.port != 443) -> true
-                NetGuard.isIPLiteral(host) -> NetGuard.isBlockedIP(host.trim('[', ']'))
-                else -> inst.host.fixture == null && NetGuard.resolvesToBlocked(host)
-            }
-            if (blocked) {
+            if (isBlockedPublicUrl(u)) {
                 inst.host.log("✕ 丢弃非公网 HTTPS 的流地址 ${host ?: u.take(40)}"); return@mapIndexedNotNull null
             }
             val fmt = st.optString("format").ifEmpty { if (u.contains(".m3u8")) "hls" else "mp4" }
             var key = PluginOut.s(st.opt("key"), 64)
             var inlineManifest: String? = null
+            // P7: a hls.keys entry that does not decode to exactly 16 bytes is unusable; remember it
+            // so the stream is dropped below instead of silently playing key-less.
+            var keyInvalid = false
             val rawM = st.optString("hlsManifest")
             if (rawM.contains("#EXTM3U") && rawM.length <= (2 shl 20)) {
                 inlineManifest = rawM
@@ -453,10 +463,19 @@ class PluginVideo(val inst: PluginInstance, private val extraDomains: List<Strin
                             if (firstKey != null) {
                                 val kd = runCatching { Base64Codec.decode(firstKey) }.getOrNull()
                                 if (kd != null && kd.size == 16) key = kd.joinToString("") { "%02x".format(it) }
+                                else keyInvalid = true
                             }
                         }
                     }
                 }
+            }
+            // P7: a non-empty key that is not a valid 16-byte hex key means this encrypted stream can
+            // never decrypt. Drop the stream and log it, like an invalid URL, instead of playing it
+            // key-less (which fails later as undecodable video with no diagnosis). This also keeps a
+            // garbage non-empty key from pushing the stream down the mp4Cenc path in `kind` below:
+            // only a validated key reaches that check.
+            if (keyInvalid || (key.isNotEmpty() && !isValidHlsKeyHex(key))) {
+                inst.host.log("✕ 丢弃 key 无效的流地址 ${host ?: u.take(40)}"); return@mapIndexedNotNull null
             }
             val kind = when {
                 fmt == "cenc" -> HGStreamKind.mp4Cenc
@@ -476,8 +495,17 @@ class PluginVideo(val inst: PluginInstance, private val extraDomains: List<Strin
             HGStream("p$i", PluginOut.s(st.opt("name"), 40).ifEmpty { host }, u, key = key, kind = kind, headers = h, hlsManifest = inlineManifest, lan = false)
         }
         val first = streams.firstOrNull() ?: throw ProviderException.upstream("插件没有返回可播放的公网 HTTPS 地址")
+        // P5: the danmaku address gets the same public-HTTPS-443 SSRF guards as stream URLs
+        // (isBlockedPublicUrl above). A rejected address is dropped with a log line, not passed on:
+        // otherwise it would be a second, unguarded fetch channel into the local network.
+        // The fetch side is guarded as well — ExternalDanmaku.fetch defaults to the guarded client
+        // (lan=false), and callers pass the owning stream's lan (plugin streams are lan=false
+        // since P2), so a 30x to a private address is refused at the transport layer too.
+        val danmakuRaw = PluginOut.url(o.opt("danmaku"))
+        val danmaku = danmakuRaw.takeIf { it.isNotEmpty() && !isBlockedPublicUrl(it) }
+        if (danmakuRaw.isNotEmpty() && danmaku == null) inst.host.log("✕ 丢弃非公网 HTTPS 的弹幕地址 ${danmakuRaw.take(60)}")
         return HGResolvedVideo(ep.vid, first.url, streams = streams, expiresAt = o.optLong("expiresAt"),
-            danmaku = PluginOut.url(o.opt("danmaku")).ifEmpty { null })
+            danmaku = danmaku)
     }
 
     fun hasDanmaku(): Boolean = "danmaku" in m.capabilities || DANMAKU_EXPORT_RE.containsMatchIn(inst.bundle.source)
@@ -597,6 +625,15 @@ class PluginVideo(val inst: PluginInstance, private val extraDomains: List<Strin
     }
 
     companion object {
+        /** P7: a usable HLS/CENC key is exactly 16 bytes of hex — even length, hex characters only,
+         * decoding to 16 bytes (32 hex chars). Anything else can never decrypt and must be dropped
+         * at parse time, not carried into [HGStream]. */
+        internal fun isValidHlsKeyHex(key: String): Boolean {
+            if (key.isEmpty() || key.length % 2 != 0) return false
+            if (!key.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }) return false
+            return key.length / 2 == 16
+        }
+
         internal fun parseBlocks(
             raw: Any?,
             media: DomainPolicy,
