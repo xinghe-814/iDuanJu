@@ -220,6 +220,14 @@ object EpisodeCache {
         if (renditions || !text.trimStart('﻿').startsWith("#EXTM3U")) return null
         if (!hasInline && "#EXT-X-ENDLIST" !in text && "#EXT-X-PLAYLIST-TYPE:VOD" !in text) return null
         val keyBytes = if (hasHlsKey) hexToBytes(s.key)?.takeIf { it.size == 16 } else null
+        // P7: the playlist declares an HLS key but it is not a usable 16-byte key (bad hex, wrong
+        // length). Do not silently play it key-less — decryption would fail with no diagnosis.
+        // Return null so open() falls back to the original address instead of a rewritten
+        // playlist whose #EXT-X-KEY was left pointing at the (unusable) source key.
+        if (hasHlsKey && keyBytes == null) {
+            android.util.Log.i("IDJ", "HLS key 无效，已回退到原地址: ${s.url.take(80)}")
+            return null
+        }
         if (keyBytes != null) {
             val kf = File(dir(), safeName(vid) + "-" + md5(s.url).take(8) + ".key")
             kf.writeBytes(keyBytes)

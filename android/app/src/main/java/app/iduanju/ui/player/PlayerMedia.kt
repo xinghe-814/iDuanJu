@@ -36,6 +36,7 @@ import app.iduanju.core.hongguo.HGNet
 import app.iduanju.core.hongguo.HGStreamKind
 import app.iduanju.core.hongguo.HGSubtitle
 import app.iduanju.core.util.NetGuard
+import app.iduanju.core.util.SubtitleUrlGuard
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runInterruptible
 import okhttp3.ConnectionPool
@@ -363,16 +364,24 @@ internal object PlayerSources {
     }
 
     private fun subtitle(s: HGSubtitle): MediaItem.SubtitleConfiguration? {
-        if (s.url.isBlank()) return null
-        val hint = (s.format.orEmpty() + " " + s.url.substringBefore('?').substringAfterLast('.')).lowercase()
+        // P4: a subtitle URL is a fetch channel like a stream URL, so it goes through the same
+        // SSRF guard (https-only, 443, no userinfo, no private IP / private DNS resolution).
+        // A rejected track is dropped and logged, like an invalid stream address: the other
+        // tracks still play and the episode itself is not failed. The format sniffing below
+        // (F5) is untouched.
+        val url = SubtitleUrlGuard.clean(s.url) ?: run {
+            android.util.Log.w("IDJ", "丢弃未通过安全校验的字幕地址 host=${Uri.parse(s.url).host} name=${s.name} lang=${s.language}")
+            return null
+        }
+        val hint = (s.format.orEmpty() + " " + url.substringBefore('?').substringAfterLast('.')).lowercase()
         val mime = when {
             "vtt" in hint -> MimeTypes.TEXT_VTT
             "ass" in hint || "ssa" in hint -> MimeTypes.TEXT_SSA
             "ttml" in hint || "dfxp" in hint || "xml" in hint -> MimeTypes.APPLICATION_TTML
             else -> MimeTypes.APPLICATION_SUBRIP
         }
-        return MediaItem.SubtitleConfiguration.Builder(Uri.parse(s.url)).setMimeType(mime).setLabel(s.name.ifBlank { null })
-            .setLanguage(s.language?.ifBlank { null }).setId("ext:" + s.url.hashCode()).build()
+        return MediaItem.SubtitleConfiguration.Builder(Uri.parse(url)).setMimeType(mime).setLabel(s.name.ifBlank { null })
+            .setLanguage(s.language?.ifBlank { null }).setId("ext:" + url.hashCode()).build()
     }
 }
 

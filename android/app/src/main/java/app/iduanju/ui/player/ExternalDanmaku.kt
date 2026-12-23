@@ -19,8 +19,11 @@ internal object ExternalDanmaku {
     private const val MAX_TIME = 360_000.0
     private val node = Regex("""<d\s+[^>]*?p="([^"]*)"[^>]*>(.*?)</d>""", RegexOption.DOT_MATCHES_ALL)
 
-    /** Blocking; call off the main thread. [lan]: may the address lead into the local network. */
-    fun fetch(url: String, lan: Boolean = true): HGDanmakuResult = try {
+    /** Blocking; call off the main thread. [lan]: may the address lead into the local network.
+     * P5: defaults to false (guarded client) — plugin danmaku addresses are public HTTPS by
+     * construction (PluginVideo.resolve validates them like stream URLs), so they never
+     * legitimately lead into the local network; pass true only for an explicitly local/LAN source. */
+    fun fetch(url: String, lan: Boolean = false): HGDanmakuResult = try {
         val text = PlayerHttp.client(lan).newCall(Request.Builder().url(url).header("User-Agent", PlayerHttp.DEFAULT_UA).build()).execute().use { resp ->
             if (!resp.isSuccessful) return HGDanmakuResult(emptyList(), error = "弹幕 HTTP ${resp.code}")
             val body = resp.body ?: return HGDanmakuResult(emptyList())
