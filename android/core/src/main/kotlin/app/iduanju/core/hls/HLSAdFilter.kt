@@ -140,7 +140,28 @@ object HLSAdFilter {
         if (drop.isEmpty() || removedSeconds > total * 0.4 || drop.size >= segs.size)
             return Result(text, 0, 0.0, if (drop.isEmpty()) emptyList() else listOf("skipped: too much (${removedSeconds.toInt()}s)"))
 
-        val out = ArrayList(header)
+        val out = ArrayList<String>()
+        // Y14：删段后修正两个序号。MEDIA-SEQUENCE 是首个保留分片的序号，等于原值 + 首个
+        // 保留分片之前被删的分片数；DISCONTINUITY-SEQUENCE 是首个保留分片的 discontinuity
+        // 序号，等于原值 + 首个保留分片之前（包括它自身分界标记）的 #EXT-X-DISCONTINUITY 数。
+        // 中间删段不影响这两个值（其余分片序号由首个序号隐式递增）。无删段时早已原样返回。
+        val firstKept = segs.indices.first { it !in drop }
+        val removedBeforeFirst = drop.count { it < firstKept }
+        val discBeforeFirst = segs.indices.count { it <= firstKept && segs[it].discontinuity }
+        for (line in header) {
+            val up = line.uppercase()
+            when {
+                up.startsWith("#EXT-X-MEDIA-SEQUENCE:") -> {
+                    val v = up.substringAfter(":").trim().toLongOrNull()
+                    out.add(if (v != null) "#EXT-X-MEDIA-SEQUENCE:${v + removedBeforeFirst}" else line)
+                }
+                up.startsWith("#EXT-X-DISCONTINUITY-SEQUENCE:") -> {
+                    val v = up.substringAfter(":").trim().toLongOrNull()
+                    out.add(if (v != null) "#EXT-X-DISCONTINUITY-SEQUENCE:${v + discBeforeFirst}" else line)
+                }
+                else -> out.add(line)
+            }
+        }
         var lastKey: String? = null; var lastMap: String? = null; var disc = false; var first = true
         for ((i, s) in segs.withIndex()) {
             if (i in drop) { if (!first) disc = true; continue }
