@@ -695,13 +695,19 @@ class PluginHost(
         fun gunzip(bytes: ByteArray): ByteArray {
             val input = ByteArrayInputStream(bytes)
             return try {
-                when {
+                val stream = when {
                     bytes.size > 2 && bytes[0] == 0x1f.toByte() && bytes[1] == 0x8b.toByte() ->
-                        GZIPInputStream(input).readBytes()
+                        GZIPInputStream(input)
                     bytes.size > 2 && bytes[0] == 0x78.toByte() ->
-                        InflaterInputStream(input).readBytes()
+                        InflaterInputStream(input)
                     else -> throw fail("解压失败：不是 gzip / zlib 流")
                 }
+                // Zip bomb guard: same 20 MB cap as HTTP response bodies (MAX_BODY).
+                // readCapped stops after MAX_BODY + 1 bytes, so at most ~20 MB is ever
+                // allocated even when a tiny compressed input expands to GBs.
+                val out = readCapped(stream, MAX_BODY + 1)
+                if (out.size > MAX_BODY) throw PluginException("E_MEMORY", "解压结果超过 20MB")
+                out
             } catch (e: PluginException) {
                 throw e
             } catch (_: Exception) {

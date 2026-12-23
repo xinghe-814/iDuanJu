@@ -466,7 +466,14 @@ class PluginVideo(val inst: PluginInstance, private val extraDomains: List<Strin
             }
             val h = PluginOut.headers(st.opt("headers")).toMutableMap()
             if (h.keys.none { it.equals("user-agent", true) }) h["User-Agent"] = inst.host.learnedUA ?: PluginHost.DEFAULT_UA
-            HGStream("p$i", PluginOut.s(st.opt("name"), 40).ifEmpty { host }, u, key = key, kind = kind, headers = h, hlsManifest = inlineManifest)
+            // P2: plugin streams are public HTTPS-443 by construction (see the SSRF guards above), so they never
+            // legitimately lead into the local network. lan=false routes every fetch of this stream — sniff,
+            // playlist, prefetch and ExoPlayer — through the guarded client (PlayerLanGuard DNS filtering +
+            // network interceptor), which OkHttp re-runs on each redirect hop: a 30x to a private IP is
+            // refused at the transport layer, while a legitimate CDN 302 (public -> public) still works.
+            // lan=true stays reserved for sources that are explicitly allowed to be local (e.g. TG files,
+            // Hongguo/Huangguo direct streams); do not flip this back without a redirect-safety review.
+            HGStream("p$i", PluginOut.s(st.opt("name"), 40).ifEmpty { host }, u, key = key, kind = kind, headers = h, hlsManifest = inlineManifest, lan = false)
         }
         val first = streams.firstOrNull() ?: throw ProviderException.upstream("插件没有返回可播放的公网 HTTPS 地址")
         return HGResolvedVideo(ep.vid, first.url, streams = streams, expiresAt = o.optLong("expiresAt"),
