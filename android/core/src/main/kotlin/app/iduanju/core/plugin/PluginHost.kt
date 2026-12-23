@@ -3,6 +3,7 @@ package app.iduanju.core.plugin
 import app.iduanju.core.util.Base64Codec
 import app.iduanju.core.util.CFDetect
 import app.iduanju.core.util.NetGuard
+import app.iduanju.core.util.PluginLanGuard
 import okhttp3.Cookie
 import okhttp3.CookieJar
 import okhttp3.HttpUrl
@@ -105,7 +106,15 @@ class PluginHost(
             }
         }
     }
-    private val baseHttp = OkHttpClient.Builder().cookieJar(jar).followRedirects(false).followSslRedirects(false).build()
+    // Y12: the plugin HTTP client resolves and connects through PluginLanGuard (core-side
+    // counterpart of the player's PlayerLanGuard): the Dns filter makes the resolution OkHttp
+    // connects with the filtered one, closing the DNS-rebinding TOCTOU window between check()
+    // and connect; the network interceptor covers IP-literal hosts, which OkHttp never sends
+    // through Dns. directHttp/tlsHttp derive from baseHttp via newBuilder(), so they inherit
+    // both. check() stays as the pre-check (clear E_PERMISSION errors); the guard is the
+    // backstop that cannot be raced.
+    private val baseHttp = OkHttpClient.Builder().cookieJar(jar).dns(PluginLanGuard)
+        .addNetworkInterceptor(PluginLanGuard).followRedirects(false).followSslRedirects(false).build()
     private val directHttp = baseHttp.newBuilder().proxy(java.net.Proxy.NO_PROXY).build()
     private val tlsHttp by lazy { PluginTls.clientFrom(baseHttp) }
     private val tlsDirectHttp by lazy { tlsHttp.newBuilder().proxy(java.net.Proxy.NO_PROXY).build() }
@@ -710,7 +719,12 @@ class PluginHost(
         val i = nextNode++; html[i] = e; i
     }
     private fun node(i: Int): Element = synchronized(html) { html[i] } ?: throw PluginException("E_INTERNAL", "节点已失效")
-    private fun htmlParse(text: String, base: String): Int = register(Jsoup.parse(text, base))
+    private fun htmlParse(text: String, base: String): Int {
+        // Y10: bound the input before Jsoup builds the DOM (MAX_NODES only caps registration,
+        // which happens after the parse has already peaked).
+        if (text.length > MAX_HTML_TEXT_CHARS) throw PluginException("E_MEMORY", "HTML 文本过大（${text.length} 字符，超过 ${MAX_HTML_TEXT_CHARS / 1024 / 1024}MB）")
+        return register(Jsoup.parse(text, base))
+    }
     private fun htmlSelect(i: Int, q: String, first: Boolean): List<Int> {
         val n = node(i)
         val r = try { if (first) listOfNotNull(n.selectFirst(q)) else n.select(q).toList() } catch (e: Exception) { throw PluginException("E_PARSE", "选择器不合法：$q") }
@@ -724,6 +738,15 @@ class PluginHost(
         const val MAX_BODY = 20 * 1024 * 1024
         const val STORAGE_LIMIT = 1 shl 20
         const val MAX_NODES = 300_000
+        /**
+         * Y10: cap on the text passed to `html.parse` (chars). Chosen over lowering MAX_NODES:
+         * the node cap only limits registration into the `html` map, after Jsoup has already
+         * built the full DOM — a 50 MB page would peak during `Jsoup.parse` itself, before any
+         * node is registered. The text cap bounds the parse input directly (8 MB chars ≈ a DOM
+         * in the tens of MB); MAX_NODES stays as the separate registry cap. Over the cap throws
+         * E_MEMORY, counted toward the 3-strike auto-disable.
+         */
+        const val MAX_HTML_TEXT_CHARS = 8 * 1024 * 1024
         val FORBIDDEN_HEADERS = setOf("cookie", "cookie2", "host", "proxy-authorization", "connection",
             "content-length", "transfer-encoding", "te", "upgrade", "proxy-connection", "keep-alive")
 

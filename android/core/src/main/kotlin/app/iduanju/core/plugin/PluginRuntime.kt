@@ -192,6 +192,19 @@ class PluginInstance(
     /** Called after every counted [call] with null on success or the thrown [PluginException] (iOS `PluginRuntime.call` watchdog bookkeeping; skipped when `countWatchdog=false`). */
     private val onOutcome: ((PluginException?) -> Unit)? = null,
 ) {
+    companion object {
+        /**
+         * Y9: cap on the plugin call result JSON (chars). The JS string already occupies the
+         * 64 MB QuickJS heap and is copied to a UTF-16 Java String (~2 bytes/char) before this
+         * check, so the cap cannot prevent that copy — but it bounds the JSONTokener parse
+         * amplification: the JSONObject/JSONArray tree is typically several times the source
+         * text, and the per-call `PluginOut.objs(..., 500)` truncations only run after the
+         * parse has already peaked. 8 MB chars ≈ 16 MB String + a parse tree in the tens of
+         * MB; normal plugin results are KB-scale, so 8 MB leaves ample headroom. Over the cap
+         * throws E_MEMORY, which [PluginFailureTracker] counts toward the 3-strike auto-disable.
+         */
+        const val MAX_RESULT_JSON_CHARS = 8 * 1024 * 1024
+    }
     constructor(bundle: PluginBundle, host: PluginHost, engineFactory: () -> PluginEngine) : this(bundle, host, engineFactory, null)
     private val thread: ExecutorService = Executors.newSingleThreadExecutor { r -> Thread(r, "plugin-" + bundle.manifest.id).apply { isDaemon = true } }
     private var engine: PluginEngine? = null
@@ -251,7 +264,12 @@ class PluginInstance(
                     val st = e.eval("globalThis.__idjState", "st.js")?.toString()
                     val r = e.eval("globalThis.__idjResult", "r.js")?.toString() ?: ""
                     when (st) {
-                        "ok" -> JSONTokener(r.ifEmpty { "null" }).nextValue()
+                        "ok" -> {
+                            // Y9: bound the parse before JSONTokener amplifies the text into an
+                            // object tree (see MAX_RESULT_JSON_CHARS).
+                            if (r.length > MAX_RESULT_JSON_CHARS) throw PluginException("E_MEMORY", "插件返回结果过大（${r.length} 字符，超过 ${MAX_RESULT_JSON_CHARS / 1024 / 1024}MB）")
+                            JSONTokener(r.ifEmpty { "null" }).nextValue()
+                        }
                         "error" -> throw PluginException.fromJSON(r)
                         else -> throw PluginException("E_INTERNAL", "插件 Promise 未完成（$fn）")
                     }
