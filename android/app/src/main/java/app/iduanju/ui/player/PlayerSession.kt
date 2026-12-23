@@ -126,9 +126,11 @@ class PlaybackClock {
     }
 }
 
-/** One selectable audio / subtitle track. */
+/** One selectable audio / subtitle track. [languageTag] is the raw BCP 47 tag (F2 preference matching),
+ * [supported] false = the device cannot decode this track; it stays as a "不支持" row (F8). */
 @Stable
-class TrackChoice(val label: String, val detail: String, val selected: Boolean, internal val group: Tracks.Group, internal val index: Int)
+class TrackChoice(val label: String, val detail: String, val selected: Boolean, internal val group: Tracks.Group, internal val index: Int,
+    val languageTag: String? = null, val supported: Boolean = true)
 
 /**
  * Everything the one player knows, for every source: short drama, long video, live playlists, novel video
@@ -334,6 +336,7 @@ class PlayerSession internal constructor(
             tags = TechTags.from(player, quality)
             audioTracks = choices(tracks, C.TRACK_TYPE_AUDIO)
             textTracks = choices(tracks, C.TRACK_TYPE_TEXT)
+            reapplySubtitlePref()
         }
         // videoFormat / audioFormat are populated once the renderers start, after onTracksChanged
         override fun onRenderedFirstFrame() = frameShown()
@@ -653,7 +656,7 @@ class PlayerSession internal constructor(
                     ?: withContext(Dispatchers.Default) { DecoderCaps.pick(r.streams, prefer) } ?: throw IllegalStateException(r.err ?: "无可用流")
                 stream = s
                 openedAt = System.currentTimeMillis()
-                val p = prepared?.takeIf { it.quality == s.quality } ?: EpisodeCache.open(ep.vid, s, channelList, forceSniff) { status = it }
+                val p = prepared?.takeIf { it.quality == s.quality } ?: EpisodeCache.open(ep.vid, s, channelList, forceSniff, expiresAt = r.expiresAt) { status = it }
                 if (!channelList && useVidCache) EpisodeCache.remember(ep.vid, p)
                 play(ep, p, startAt)
             } catch (e: CancellationException) { throw e }
@@ -1156,23 +1159,55 @@ class PlayerSession internal constructor(
 
     // ── tracks ──────────────────────────────────────────────────────────────────────────────────────────
 
+    /** One row while the list is built, so duplicate text labels can be disambiguated (F8). */
+    private class ChoiceRow(var label: String, val detail: String, val selected: Boolean, val group: Tracks.Group, val index: Int, val langTag: String?, val supported: Boolean)
+
     private fun choices(tracks: Tracks, type: Int): List<TrackChoice> {
-        val out = ArrayList<TrackChoice>()
+        val rows = ArrayList<ChoiceRow>()
         for (g in tracks.groups) {
             if (g.type != type) continue
             for (i in 0 until g.length) {
-                if (!g.isTrackSupported(i)) continue
+                // F8: an unsupported track is kept as a "不支持" row instead of vanishing silently.
+                val supported = g.isTrackSupported(i)
                 val f = g.getTrackFormat(i)
-                val n = out.size + 1
-                val lang = f.language?.takeIf { it.isNotBlank() && it != "und" }?.let { java.util.Locale.forLanguageTag(it).displayLanguage.ifBlank { it } }
+                val n = rows.size + 1
+                val langTag = f.language?.takeIf { it.isNotBlank() && it != "und" }
+                val lang = langTag?.let { java.util.Locale.forLanguageTag(it).displayLanguage.ifBlank { it } }
                 val label = f.label?.takeIf { it.isNotBlank() } ?: lang ?: if (type == C.TRACK_TYPE_AUDIO) "音轨 $n" else "字幕 $n"
-                val detail = if (type == C.TRACK_TYPE_AUDIO) listOfNotNull(
+                val detail = if (!supported) "不支持" else if (type == C.TRACK_TYPE_AUDIO) listOfNotNull(
                     lang?.takeIf { it != label }, TechTags.audioName(f.sampleMimeType), f.channelCount.takeIf { it > 0 }?.let { if (it == 6) "5.1" else if (it == 8) "7.1" else "$it.0" },
                 ).joinToString(" · ") else lang?.takeIf { it != label }.orEmpty()
-                out.add(TrackChoice(label, detail, g.isTrackSelected(i), g, i))
+                rows.add(ChoiceRow(label, detail, supported && g.isTrackSelected(i), g, i, langTag, supported))
             }
         }
-        return out
+        // F8: the same label twice (e.g. two "中文" tracks, zh-Hans vs zh-Hant) — tell them apart by
+        // script / region from the language tag, never by displayLanguage alone.
+        if (type == C.TRACK_TYPE_TEXT) {
+            val counts = rows.groupingBy { it.label }.eachCount()
+            val used = HashSet<String>()
+            for (r in rows) {
+                if ((counts[r.label] ?: 0) <= 1 && used.add(r.label)) continue
+                val base = r.label
+                val suffix = subtitleVariantSuffix(r.langTag) ?: "来源"
+                var cand = "$base（$suffix）"
+                var k = 2
+                while (!used.add(cand)) { cand = "$base（$suffix·$k）"; k++ }
+                r.label = cand
+            }
+        }
+        return rows.map { TrackChoice(it.label, it.detail, it.selected, it.group, it.index, it.langTag, it.supported) }
+    }
+
+    /** F8: what sets two same-label subtitle tracks apart — script first (简体/繁體), then region. */
+    private fun subtitleVariantSuffix(tag: String?): String? {
+        val parts = tag?.takeIf { it.isNotBlank() }?.split('-') ?: return null
+        when (parts.getOrNull(1)?.lowercase()) {
+            "hans" -> return "简体"
+            "hant" -> return "繁體"
+        }
+        val region = if (parts.size >= 2) parts.last().takeIf { it.length == 2 && it.all { c -> c.isLetter() } }?.uppercase() else null
+        if (region != null) return runCatching { java.util.Locale("", region).displayCountry.ifBlank { region } }.getOrNull() ?: region
+        return tag
     }
 
     fun selectAudio(t: TrackChoice) {
@@ -1180,13 +1215,42 @@ class PlayerSession internal constructor(
             .setOverrideForType(TrackSelectionOverride(t.group.mediaTrackGroup, t.index)).build()
     }
 
-    /** null = subtitles off. */
+    /** null = subtitles off. The choice is persisted (F2) and re-applied when tracks change. */
     fun selectText(t: TrackChoice?) {
+        if (t != null && !t.supported) { hint = "该字幕暂不支持"; return }
+        applyTextSelection(t, persist = true)
+        hint = if (t == null) "字幕：关闭" else "字幕：${t.label}"
+    }
+
+    private fun applyTextSelection(t: TrackChoice?, persist: Boolean) {
         player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
             .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, t == null)
             .clearOverridesOfType(C.TRACK_TYPE_TEXT)
             .apply { if (t != null) addOverride(TrackSelectionOverride(t.group.mediaTrackGroup, t.index)) }.build()
-        hint = if (t == null) "字幕：关闭" else "字幕：${t.label}"
+        if (persist) {
+            PlayerPrefs.setSubtitleEnabled(ctx, t != null)
+            // Fall back to the label when the track carries no language tag, so the preference
+            // can still be re-applied by label on the next episode.
+            PlayerPrefs.setSubtitleLang(ctx, t?.languageTag ?: t?.label)
+        }
+    }
+
+    /** F2: after tracks change (new episode / line switch / new session), restore the persisted
+     * preference — off stays off; on re-selects the preferred language/label, otherwise leaves the
+     * player default (F3) alone. No-ops when the current selection already matches, so this never
+     * fights a manual selection or loops on its own onTracksChanged. */
+    private fun reapplySubtitlePref() {
+        if (!PlayerPrefs.getSubtitleEnabled(ctx)) {
+            if (textTracks.any { it.selected }) applyTextSelection(null, persist = false)
+            return
+        }
+        val pref = PlayerPrefs.getSubtitleLang(ctx) ?: return
+        val current = textTracks.firstOrNull { it.selected }
+        if (current != null && (subtitleLangScore(current.languageTag, pref) > 0 || current.label == pref)) return
+        val match = textTracks.firstOrNull { it.supported && subtitleLangScore(it.languageTag, pref) > 0 }
+            ?: textTracks.firstOrNull { it.supported && it.label == pref }
+            ?: return
+        if (match !== current) applyTextSelection(match, persist = false)
     }
 
     // ── clock / progress ────────────────────────────────────────────────────────────────────────────────

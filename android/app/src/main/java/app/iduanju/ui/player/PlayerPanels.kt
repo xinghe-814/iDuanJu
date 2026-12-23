@@ -448,7 +448,7 @@ private fun TracksPanel(session: PlayerSession) {
     if (text.isEmpty()) PanelRow("关闭", "当前视频没有可选字幕", true) { }
     else {
         PanelRow("关闭", "", text.none { it.selected }) { session.selectText(null) }
-        text.forEach { t -> PanelRow(t.label, t.detail, t.selected) { session.selectText(t) } }
+        text.forEach { t -> PanelRow(t.label, t.detail, t.selected, enabled = t.supported) { session.selectText(t) } }
     }
 }
 

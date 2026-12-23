@@ -56,7 +56,7 @@ internal fun PlayerSurface(session: PlayerSession, ui: PlayerUi, enhance: Enhanc
     val zoom = animateFloatAsState(target, tween(Motion.MEDIUM), label = "videoZoom")
     Box(modifier.background(Color.Black)) {
         Box(Modifier.fillMaxSize().graphicsLayer { translationY = ui.dragY }) {
-            VideoView(session, enhance, Modifier.fillMaxSize().clipToBounds().graphicsLayer { scaleX = zoom.value; scaleY = zoom.value })
+            VideoView(session, enhance, zoom.value, Modifier.fillMaxSize().clipToBounds().graphicsLayer { scaleX = zoom.value; scaleY = zoom.value })
         }
         if (session.shade) Box(Modifier.fillMaxSize().background(Color.Black))
         // First frame of the new episode until the player renders it (no second ExoPlayer / MediaCodec).
@@ -71,7 +71,7 @@ internal fun PlayerSurface(session: PlayerSession, ui: PlayerUi, enhance: Enhanc
 }
 
 @Composable
-private fun VideoView(session: PlayerSession, enhance: EnhanceState, modifier: Modifier) {
+private fun VideoView(session: PlayerSession, enhance: EnhanceState, zoom: Float, modifier: Modifier) {
     AndroidView(
         factory = {
             (android.view.LayoutInflater.from(it).inflate(app.iduanju.R.layout.player_texture_view, null) as PlayerView).apply {
@@ -101,6 +101,15 @@ private fun VideoView(session: PlayerSession, enhance: EnhanceState, modifier: M
             val tv = view.videoSurfaceView as? android.view.TextureView
             tv?.isOpaque = true
             if (tv !== enhance.textureView) enhance.textureView = tv
+            // F6: the whole VideoView — including the SubtitleView inside PlayerView — is scaled
+            // about its centre by `zoom`, so the subtitle bottom edge (42% of the height below
+            // centre at the default 8% bottom padding) moves to 42% * zoom and is clipped out of
+            // view once zoom > ~1.19. Pull the bottom padding up so the bottom edge stays at 42%
+            // below centre: b' = 0.5 - 0.42 / zoom. (The (zoom-1)/2 rule of thumb overshoots: at
+            // 2.4x it would push the subtitles to mid-screen.)
+            val def = androidx.media3.ui.SubtitleView.DEFAULT_BOTTOM_PADDING_FRACTION
+            val fraction = if (zoom <= 1f) def else (0.5f - (0.5f - def) / zoom).coerceIn(def, 0.45f)
+            view.subtitleView?.let { sv -> sv.setBottomPaddingFraction(fraction); sv.requestLayout() }
         },
         onRelease = { it.player = null },
         modifier = modifier,

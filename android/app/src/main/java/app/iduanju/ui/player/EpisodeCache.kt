@@ -20,6 +20,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
 import okhttp3.Request
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 
@@ -35,6 +37,8 @@ data class Playable(
     val sniffed: Boolean = false,
     /** May lead into the local network. */
     val lan: Boolean = true,
+    /** Epoch-ms expiry of the signed address this was opened from (F4); 0 = never expires / local file. */
+    val expiresAt: Long = 0,
 )
 
 /**
@@ -117,16 +121,65 @@ object EpisodeCache {
                     }
                     else -> return p
                 }
-            } else if (hit.fresh(RESOLVE_TTL_MS)) return p else ready.remove(vid)
+            } else if (hit.fresh(RESOLVE_TTL_MS) && !isExpired(p.expiresAt)) return p else ready.remove(vid)
         }
         val f = disk[safeName(vid)] ?: return null
         if (f.length() <= 0) { disk.remove(safeName(vid)); return null }
         val parts = f.name.removeSuffix(".mp4").split('.')
-        return Playable(f.absolutePath, parts.getOrNull(1)?.takeIf { it != "q" }, parts.getOrNull(2).orEmpty(), true)
+        // F1: the downloaded file alone carries no subtitles. Read the sidecar written when the
+        // download completed; when it is missing or unreadable the subtitles are unknown, so do
+        // NOT take the subtitle-less fast path — return null and let the caller resolve() again.
+        val subs = readSubsSidecar(vid) ?: return null
+        return Playable(f.absolutePath, parts.getOrNull(1)?.takeIf { it != "q" }, parts.getOrNull(2).orEmpty(), true, subtitles = subs)
     }
 
-    /** The streams of an episode that was already resolved and is still valid. */
-    fun peekResolved(ep: HGEpisode): HGResolvedVideo? = resolved[key(ep)]?.takeIf { it.fresh(RESOLVE_TTL_MS) }?.value
+    /** F4: the streams of an episode that was already resolved and is still valid. An expired signed
+     * address is a miss, so the caller resolves again instead of playing a dead URL. */
+    fun peekResolved(ep: HGEpisode): HGResolvedVideo? = resolved[key(ep)]
+        ?.takeIf { it.fresh(RESOLVE_TTL_MS) && !isExpired(it.value.expiresAt) }?.value
+
+    /**
+     * F4: `expiresAt` is normalized to epoch milliseconds at parse time (0 = never expires), but
+     * the Hongguo path still stores seconds (`HGClientResolve` compares against
+     * `currentTimeMillis() / 1000`). Values below 1e12 are therefore read as seconds — the same
+     * threshold `PluginVideo.normalizeExpiresAt` uses — instead of treating every Hongguo address
+     * as already expired.
+     */
+    internal fun isExpired(expiresAt: Long): Boolean {
+        if (expiresAt <= 0L) return false
+        val ms = if (expiresAt < 1_000_000_000_000L) expiresAt * 1000 else expiresAt
+        return ms <= System.currentTimeMillis()
+    }
+
+    // ── subtitle sidecar (F1) ─────────────────────────────────────────────────────────────────────────
+
+    /** Subtitles live next to the downloaded file: `<safeName(vid)>.subs.json`. */
+    private fun subsSidecarFile(vid: String) = File(dir(), safeName(vid) + ".subs.json")
+
+    /** Written when a CENC download completes (and when an already-downloaded file is opened again),
+     * so a re-watch after an app restart still has subtitles. An empty list is written as-is: it
+     * means the resolve that produced this download genuinely had no subtitles. */
+    private fun writeSubsSidecar(vid: String, subs: List<HGSubtitle>) {
+        runCatching {
+            val arr = JSONArray()
+            for (s in subs) arr.put(JSONObject().put("name", s.name).put("url", s.url)
+                .put("language", s.language).put("format", s.format))
+            subsSidecarFile(vid).writeText(JSONObject().put("subs", arr).toString())
+        }.onFailure { android.util.Log.i("IDJ", "字幕边车写入失败: ${it.javaClass.simpleName}") }
+    }
+
+    /** null = no sidecar, or unreadable: subtitles unknown, the caller must resolve() again. */
+    private fun readSubsSidecar(vid: String): List<HGSubtitle>? = runCatching {
+        val f = subsSidecarFile(vid)
+        if (!f.exists()) return null
+        JSONObject(f.readText()).optJSONArray("subs")?.let { arr ->
+            List(arr.length()) { i ->
+                val o = arr.getJSONObject(i)
+                HGSubtitle(o.optString("name"), o.optString("url"),
+                    o.optString("language").takeIf { it.isNotEmpty() }, o.optString("format").takeIf { it.isNotEmpty() })
+            }
+        }
+    }.onFailure { android.util.Log.i("IDJ", "字幕边车读取失败: ${it.javaClass.simpleName}") }.getOrNull()
 
     /** Decoded first video frame, for instant swipe-back and next-episode previews. */
     fun peekFirstFrame(vid: String): android.graphics.Bitmap? = synchronized(firstFrames) { firstFrames.get(vid) }
@@ -171,8 +224,10 @@ object EpisodeCache {
     /** Cancel superseded in-flight episode resolutions when switching away. */
     fun abandon(keep: String?) { resolving.values.filter { it.vid != keep }.forEach { it.task.cancel() } }
 
-    /** [live] streams are always played from their own address: a rewritten playlist would be a snapshot. */
-    suspend fun open(vid: String, s: HGStream, live: Boolean = false, forceSniff: Boolean = false, onStatus: (String) -> Unit = {}): Playable = withContext(Dispatchers.IO) {
+    /** [live] streams are always played from their own address: a rewritten playlist would be a snapshot.
+     * [expiresAt] is the resolved address's epoch-ms expiry (F4); only the remote-address Playable
+     * carries it — local files and decrypting streams are playable regardless. */
+    suspend fun open(vid: String, s: HGStream, live: Boolean = false, forceSniff: Boolean = false, expiresAt: Long = 0, onStatus: (String) -> Unit = {}): Playable = withContext(Dispatchers.IO) {
         if (s.key.isNotEmpty() && s.kind == HGStreamKind.mp4Cenc) return@withContext openCenc(vid, s)
         var kind = if (forceSniff) null else MediaKinds.guess(s.url, s.format, s.kind)
         val sniffed = kind == null
@@ -183,7 +238,7 @@ object EpisodeCache {
             onStatus("解析播放列表…")
             localPlaylist(vid, s)?.let { return@withContext it.copy(sniffed = sniffed) }
         }
-        Playable(s.url, s.quality, s.codec, false, hls = kind == MediaKind.Hls, headers = s.headers, kind = kind, subtitles = s.subtitles, live = live, sniffed = sniffed, lan = s.lan)
+        Playable(s.url, s.quality, s.codec, false, hls = kind == MediaKind.Hls, headers = s.headers, kind = kind, subtitles = s.subtitles, live = live, sniffed = sniffed, lan = s.lan, expiresAt = expiresAt)
     }
 
     private fun hexToBytes(hex: String): ByteArray? {
@@ -246,12 +301,15 @@ object EpisodeCache {
 
     private fun openCenc(vid: String, s: HGStream): Playable {
         val f = File(dir(), "${safeName(vid)}.${safePart(s.quality)}.${safePart(s.codec)}.mp4")
-        if (f.length() > 0) return Playable(f.absolutePath, s.quality, s.codec, true, subtitles = s.subtitles)
+        // F1: an already-downloaded file is opened with fresh subtitles — persist them now, so the
+        // next app restart (when `ready` is empty) can read them from the sidecar.
+        if (f.length() > 0) { writeSubsSidecar(vid, s.subtitles); return Playable(f.absolutePath, s.quality, s.codec, true, subtitles = s.subtitles) }
         val id = md5(f.name)
         val urls = listOfNotNull(s.url, s.backupURL?.takeIf { it.isNotBlank() && it != s.url })
         CencStore.open(id, urls) {
             CencFile(id, urls, mapOf("User-Agent" to "com.phoenix.read/73932"), s.key, f, lan = s.lan) { file ->
                 disk[safeName(vid)] = file
+                writeSubsSidecar(vid, s.subtitles)
                 ready[vid] = Stamped(Playable(file.absolutePath, s.quality, s.codec, true, subtitles = s.subtitles))
                 trim(file)
                 scope.launch { cacheFirstFrame(vid, file.absolutePath) }
@@ -277,6 +335,7 @@ object EpisodeCache {
     fun discard(ep: HGEpisode, path: String) {
         forget(ep)
         disk.remove(safeName(ep.vid))
+        runCatching { subsSidecarFile(ep.vid).delete() }
         scope.launch { runCatching { File(path).takeIf { it.parentFile == dir() }?.delete() } }
     }
 
@@ -288,7 +347,7 @@ object EpisodeCache {
         inflight[ep.vid]?.takeIf { it.isActive } ?: scope.async(start = CoroutineStart.LAZY) {
             val r = resolve(ep).await()
             val s = DecoderCaps.pick(r.streams, prefer) ?: throw Exception(r.err ?: "无可用流")
-            open(ep.vid, s).also { p ->
+            open(ep.vid, s, expiresAt = r.expiresAt).also { p ->
                 remember(ep.vid, p)
                 if (p.uri.startsWith("$CENC_SCHEME://")) CencStore.get(p.uri.removePrefix("$CENC_SCHEME://"))?.prefetch(CENC_WARM_BYTES)
                 else if (p.uri.startsWith("/") && !p.hls) scope.launch { cacheFirstFrame(ep.vid, p.uri) }
@@ -334,13 +393,18 @@ object EpisodeCache {
 
     /** Preserve the file returned to the player even when it alone exceeds the budget. */
     private fun trim(keep: File) {
-        val files = dir().listFiles()?.filter { it != keep && !it.name.endsWith(".part") }?.sortedBy { it.lastModified() } ?: return
+        // F1: sidecars are not counted toward the budget and are never deleted on their own — a
+        // sidecar is deleted together with its .mp4, so subtitles never outlive their episode.
+        val files = dir().listFiles()?.filter { it != keep && !it.name.endsWith(".part") && !it.name.endsWith(".subs.json") }?.sortedBy { it.lastModified() } ?: return
         var total = files.sumOf { it.length() } + keep.length()
         val budget = IdjApp.instance.settings.playbackCacheMB.toLong() shl 20
         for (f in files) {
             if (total < budget) break
             total -= f.length()
-            if (f.delete()) disk.remove(f.name.substringBefore('.'), f)
+            if (f.delete()) {
+                disk.remove(f.name.substringBefore('.'), f)
+                if (f.name.endsWith(".mp4")) runCatching { subsSidecarFile(f.name.substringBefore('.')).delete() }
+            }
         }
     }
 }
