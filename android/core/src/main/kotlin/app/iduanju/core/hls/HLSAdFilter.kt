@@ -6,7 +6,10 @@ import java.net.URI
  * 「去广告」 — faithful port of STV/Playback/HLSAdFilter.swift. Removes inserted ad segments from an HLS
  * **media** playlist. Rules (never a blanket DISCONTINUITY drop — 如意 cuts every 5 segments):
  * 1. a segment whose URI contains `adjump`;
- * 2. a DISCONTINUITY-bounded block on another host / directory than the main content, 5–30 s and ≤ 10 segments;
+ * 2. a DISCONTINUITY-bounded block on another host / directory than the main content, 5–30 s and ≤ 10 segments,
+ *    AND showing an ad signature: an ad-like token in a segment URI (`ad`/`ads`/`promo`/…), or a mean segment
+ *    duration far off the main content's (×0.5 / ×2.0). Foreign host/dir alone is only a weak signal — a legit
+ *    intro/outro/chapter block on another directory or a failover CDN must not be dropped.
  * 3. when the main content is AES-128, a `METHOD=NONE` block of 8–30 s;
  * 4. segment URIs repeated within the episode (< 25 % of duration).
  * Safety: never removes more than 40 % of the playlist's duration; master playlists pass through.
@@ -24,6 +27,25 @@ object HLSAdFilter {
     data class Result(val text: String, val removed: Int, val removedSeconds: Double, val reasons: List<String>)
 
     private fun resolve(base: URI, s: String): URI? = try { base.resolve(URI(s.replace(" ", "%20"))) } catch (_: Exception) { null }
+
+    /**
+     * Ad-signature tokens for rule 2. Matched against whole path/host tokens (split on
+     * non-alphanumerics), never raw substrings — a plain `contains("ad")` would false-positive on
+     * words like "download" or "ready". `ad`/`ads` followed by digits (`ad0001.ts`) also counts.
+     */
+    private val adTokens = setOf(
+        "ad", "ads", "advert", "adverts", "advertisement", "advertisements",
+        "promo", "promos", "promotion", "promotions",
+        "commercial", "commercials", "sponsor", "sponsors", "sponsored",
+        "preroll", "midroll", "postroll", "adbreak", "adpod", "interstitial"
+    )
+    private fun looksLikeAd(uri: String): Boolean {
+        val tokens = uri.lowercase().split(Regex("[^a-z0-9]+")).filter { it.isNotEmpty() }
+        return tokens.any { t ->
+            t in adTokens || t.startsWith("advert") || t.startsWith("promo") ||
+                t.matches(Regex("ads?\\d+"))
+        }
+    }
 
     fun filter(text: String, base: URI): Result {
         val lines = text.split("\n").map { it.trim() }
@@ -83,7 +105,16 @@ object HLSAdFilter {
             val bHost = major(blk, ::host)?.first ?: ""
             val bDir = major(blk, ::dir)?.first ?: ""
             val foreign = bHost != mainHost || (dirReliable && bDir != mainDir?.first)
-            if (foreign && dur in 5.0..30.0 && blk.size <= 10) { drop.addAll(blk); reasons.add("foreign $bHost$bDir ${dur.toInt()}s"); continue }
+            // Rule 2: foreign host/dir alone is only a weak signal (P8 — a legit intro/outro on
+            // another directory or a failover-CDN slice looks exactly like that). Only drop when
+            // the block also shows an ad signature: an ad-like URI token, or a mean segment
+            // duration far off the main content's (ads are often cut at a different cadence).
+            val adLike = blk.any { looksLikeAd(segs[it].url?.toString() ?: segs[it].uri) }
+            val mainIdx = all - blk.toSet()
+            val mainAvg = if (mainIdx.isEmpty()) 0.0 else mainIdx.sumOf { segs[it].duration } / mainIdx.size
+            val blkAvg = if (blk.isEmpty()) 0.0 else dur / blk.size
+            val durationOutlier = mainAvg > 0 && (blkAvg < mainAvg * 0.5 || blkAvg > mainAvg * 2.0)
+            if (foreign && dur in 5.0..30.0 && blk.size <= 10 && (adLike || durationOutlier)) { drop.addAll(blk); reasons.add("foreign-ad $bHost$bDir ${dur.toInt()}s"); continue }
             if (mainEncrypted && blk.all { !segs[it].encrypted } && dur in 8.0..30.0) { drop.addAll(blk); reasons.add("clear-in-AES ${dur.toInt()}s") }
         }
         val seen = LinkedHashMap<String, MutableList<Int>>()
