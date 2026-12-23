@@ -101,6 +101,40 @@ class HLSAdFilterTest {
         assertEquals(m, HLSAdFilter.filter(m, base).text)
     }
 
+    @Test fun sequenceNumbersAdvanceAfterLeadingRemoval() {
+        // Y14 回归：删掉开头 3 段广告后，首个保留分片的序号必须前移。
+        // 原 MEDIA-SEQUENCE:7，删 3 段 → 10；原 DISCONTINUITY-SEQUENCE:2，
+        // 首个保留分片前有 1 个 #EXT-X-DISCONTINUITY（它自身所在块的分界）→ 3。
+        val body = segs("https://ts1.yhzybf.com/ad/a", 0..2, 5.0) + "#EXT-X-DISCONTINUITY" + segs("main", 0..30)
+        val text = (listOf("#EXTM3U", "#EXT-X-VERSION:3", "#EXT-X-TARGETDURATION:10", "#EXT-X-MEDIA-SEQUENCE:7", "#EXT-X-DISCONTINUITY-SEQUENCE:2") + body + listOf("#EXT-X-ENDLIST")).joinToString("\n")
+        val r = HLSAdFilter.filter(text, base)
+        assertEquals(3, r.removed)
+        assertTrue(r.text.contains("#EXT-X-MEDIA-SEQUENCE:10"))
+        assertTrue(r.text.contains("#EXT-X-DISCONTINUITY-SEQUENCE:3"))
+        assertEquals("main0000.ts", uris(r.text).first())
+    }
+
+    @Test fun sequenceNumbersAdvanceAfterTwoLeadingBlocksRemoved() {
+        // Y14：开头连续删掉两个广告块（6 段、跨 2 个 discontinuity）后两个序号都要累加。
+        val body = segs("https://ts1.yhzybf.com/ad/a", 0..2, 5.0) + "#EXT-X-DISCONTINUITY" +
+            segs("https://other.example/ad/b", 0..2, 5.0) + "#EXT-X-DISCONTINUITY" + segs("main", 0..30)
+        val text = (listOf("#EXTM3U", "#EXT-X-VERSION:3", "#EXT-X-TARGETDURATION:10", "#EXT-X-MEDIA-SEQUENCE:0", "#EXT-X-DISCONTINUITY-SEQUENCE:5") + body + listOf("#EXT-X-ENDLIST")).joinToString("\n")
+        val r = HLSAdFilter.filter(text, base)
+        assertEquals(6, r.removed)
+        assertTrue(r.text.contains("#EXT-X-MEDIA-SEQUENCE:6"))
+        assertTrue(r.text.contains("#EXT-X-DISCONTINUITY-SEQUENCE:7"))
+    }
+
+    @Test fun sequenceNumbersUnchangedWhenOnlyMiddleRemoved() {
+        // Y14：只删中间段时首个保留分片不变，两个序号都不动。
+        val text = pl(segs("main", 0..9) + "#EXT-X-DISCONTINUITY" + segs("https://bfzy.example/video/adjump/time/ad", 0..2, 5.0) + "#EXT-X-DISCONTINUITY" + segs("main", 10..19))
+        val withDisc = text.replace("#EXT-X-MEDIA-SEQUENCE:0", "#EXT-X-MEDIA-SEQUENCE:4\n#EXT-X-DISCONTINUITY-SEQUENCE:1")
+        val r = HLSAdFilter.filter(withDisc, base)
+        assertEquals(3, r.removed)
+        assertTrue(r.text.contains("#EXT-X-MEDIA-SEQUENCE:4"))
+        assertTrue(r.text.contains("#EXT-X-DISCONTINUITY-SEQUENCE:1"))
+    }
+
     @Test fun toggle() {
         val text = pl(segs("main", 0..9) + "#EXT-X-DISCONTINUITY" + segs("https://bf.example/video/adjump/a", 0..1, 5.0) + "#EXT-X-DISCONTINUITY" + segs("main", 10..19))
         assertTrue(HLSAdFilter.enabled)
