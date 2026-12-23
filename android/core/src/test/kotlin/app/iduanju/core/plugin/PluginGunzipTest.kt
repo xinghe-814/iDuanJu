@@ -93,4 +93,18 @@ class PluginGunzipTest {
             assertTrue(e.message!!.contains("解压失败"))
         }
     }
+
+    /** Zip bomb guard (P1): 21 MB of zeroes gzip down to ~21 KB, but must fail with
+     * E_MEMORY instead of expanding to 21 MB in memory (and GBs for a real bomb). */
+    @Test fun oversizedDecompressedOutputFailsWithEMemory() {
+        val bomb = gzip(ByteArray(21 * 1024 * 1024)) // all zeroes: ~21 KB compressed
+        assertTrue("bomb should stay small when compressed", bomb.size < 1024 * 1024)
+        try {
+            gunzipViaHost(bomb)
+            fail("expected PluginException")
+        } catch (e: PluginException) {
+            assertEquals("E_MEMORY", e.code)
+            assertTrue(e.message!!.contains("20MB"))
+        }
+    }
 }
