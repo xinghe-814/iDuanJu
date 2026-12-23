@@ -119,7 +119,9 @@ class PluginVideoHlsKeyTest {
             v.resolve(ep())
             fail("all streams dropped, resolve must throw")
         } catch (e: ProviderException) {
-            assertTrue(e.message!!.contains("插件没有返回可播放的公网 HTTPS 地址"))
+            // Y7: the stream WAS returned, but dropped by the key guard — the error must say
+            // so ("未通过安全校验（已丢弃 1 条）"), not claim the plugin returned nothing.
+            assertTrue(e.message!!.contains("插件返回的地址未通过安全校验（已丢弃 1 条）"))
         }
     }
 
