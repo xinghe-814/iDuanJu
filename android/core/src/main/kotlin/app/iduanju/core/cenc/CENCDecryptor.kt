@@ -93,6 +93,11 @@ object CENCDecryptor {
     private fun u64(b: ByteArray, o: Int) = (u32(b, o).toULong() shl 32) or u32(b, o + 4).toULong()
     private fun fourcc(b: ByteArray, o: Int) = String(b, o, 4, Charsets.ISO_8859_1)
 
+    /** 读 n 字节前的越界校验：[p, p+n) 必须落在 box 内，否则按 parseAux 的措辞报截断。 */
+    private fun need(end: Int, p: Int, n: Int, msg: String) {
+        if (p < 0 || p.toLong() + n > end) throw Failure(msg)
+    }
+
     private fun boxes(b: ByteArray, from: Int, to: Int): List<Box> {
         val out = ArrayList<Box>(); var p = from
         while (p + 8 <= to) {
@@ -136,6 +141,7 @@ object CENCDecryptor {
             if (b.type == "pssh") patches.add(b.start + 4 to "free".toByteArray())
             if (b.type == "mvex") {
                 for (t in boxes(bytes, b.body, b.end)) if (t.type == "trex") {
+                    need(t.end, t.body + 16, 4, "trex 截断")
                     trexSizes[u32(bytes, t.body + 4)] = u32(bytes, t.body + 16)
                 }
             }
@@ -198,13 +204,17 @@ object CENCDecryptor {
     private fun parseTrak(b: ByteArray, trak: Box, patches: ArrayList<Pair<Int, ByteArray>>): TrackInfo? {
         val tkhd = child(b, trak, listOf("tkhd")) ?: return null
         // versioned: v0 20-byte times then track_id at +16? actually track_id at body+12 (v0) or body+20 (v1)
+        need(tkhd.end, tkhd.body, 1, "tkhd 截断")
         val ver = b.u(tkhd.body)
-        val trackId = if (ver == 1) u32(b, tkhd.body + 20) else u32(b, tkhd.body + 12)
+        val idOff = if (ver == 1) 20 else 12
+        need(tkhd.end, tkhd.body + idOff, 4, "tkhd 截断")
+        val trackId = u32(b, tkhd.body + idOff)
         val mdia = child(b, trak, listOf("mdia")) ?: return null
         val minf = child(b, mdia, listOf("minf")) ?: return null
         val stbl = child(b, minf, listOf("stbl")) ?: return null
         val stsd = child(b, stbl, listOf("stsd")) ?: return null
         // first sample entry
+        need(stsd.end, stsd.body + 4, 4, "stsd 截断")
         val entryCount = u32(b, stsd.body + 4)
         if (entryCount == 0u) return null
         val entry = boxes(b, stsd.body + 8, stsd.end).firstOrNull() ?: return null
@@ -218,6 +228,7 @@ object CENCDecryptor {
             val childStart = entry.body + if (entry.type == "encv") 78 else 28
             val sinf = boxes(b, childStart, entry.end).firstOrNull { it.type == "sinf" } ?: throw Failure("缺少 sinf")
             val scheme = child(b, sinf, listOf("schm")) ?: throw Failure("缺少 schm")
+            need(scheme.end, scheme.body + 4, 4, "schm 截断")
             if (fourcc(b, scheme.body + 4) != "cenc") throw Failure("仅支持 cenc AES-CTR")
             val frma = findDeep(b, sinf, "frma") ?: throw Failure("缺少 frma")
             if (frma != null && frma.body + 4 <= frma.end) {
@@ -246,28 +257,43 @@ object CENCDecryptor {
         val stsz = child(b, stbl, listOf("stsz"))
         var defaultSize = 0u; val sampleSizes = ArrayList<UInt>()
         if (stsz != null) {
+            need(stsz.end, stsz.body + 4, 4, "stsz 截断")
             defaultSize = u32(b, stsz.body + 4)
+            need(stsz.end, stsz.body + 8, 4, "stsz 截断")
             val count = u32(b, stsz.body + 8).toInt()
             if (defaultSize == 0u) {
-                for (i in 0 until count) sampleSizes.add(u32(b, stsz.body + 12 + i * 4))
+                for (i in 0 until count) {
+                    need(stsz.end, stsz.body + 12 + i * 4, 4, "stsz 截断")
+                    sampleSizes.add(u32(b, stsz.body + 12 + i * 4))
+                }
             }
         }
         val stco = child(b, stbl, listOf("stco"))
         val co64 = child(b, stbl, listOf("co64"))
         val chunkOffsets = ArrayList<Long>()
         if (stco != null) {
+            need(stco.end, stco.body + 4, 4, "stco 截断")
             val n = u32(b, stco.body + 4).toInt()
-            for (i in 0 until n) chunkOffsets.add(u32(b, stco.body + 8 + i * 4).toLong())
+            for (i in 0 until n) {
+                need(stco.end, stco.body + 8 + i * 4, 4, "stco 截断")
+                chunkOffsets.add(u32(b, stco.body + 8 + i * 4).toLong())
+            }
         } else if (co64 != null) {
+            need(co64.end, co64.body + 4, 4, "co64 截断")
             val n = u32(b, co64.body + 4).toInt()
-            for (i in 0 until n) chunkOffsets.add(u64(b, co64.body + 8 + i * 8).toLong())
+            for (i in 0 until n) {
+                need(co64.end, co64.body + 8 + i * 8, 8, "co64 截断")
+                chunkOffsets.add(u64(b, co64.body + 8 + i * 8).toLong())
+            }
         }
         val stsc = child(b, stbl, listOf("stsc"))
         val samplesPerChunk = ArrayList<Pair<UInt, UInt>>()
         if (stsc != null) {
+            need(stsc.end, stsc.body + 4, 4, "stsc 截断")
             val n = u32(b, stsc.body + 4).toInt()
             for (i in 0 until n) {
                 val o = stsc.body + 8 + i * 12
+                need(stsc.end, o, 8, "stsc 截断")
                 samplesPerChunk.add(u32(b, o) to u32(b, o + 4))
             }
         }
@@ -283,6 +309,7 @@ object CENCDecryptor {
     }
 
     private fun parseSenc(b: ByteArray, senc: Box, ivSize: Int, constIV: ByteArray): List<SampleJob> {
+        need(senc.end, senc.body, 8, "样本加密信息截断")
         val flags = (b.u(senc.body + 1) shl 16) or (b.u(senc.body + 2) shl 8) or b.u(senc.body + 3)
         val count = u32(b, senc.body + 4).toInt()
         var p = senc.body + 8
@@ -290,15 +317,17 @@ object CENCDecryptor {
         val useSub = flags and 0x2 != 0
         for (i in 0 until count) {
             val iv = when {
-                ivSize > 0 -> { val iv = b.copyOfRange(p, p + ivSize); p += ivSize; iv }
+                ivSize > 0 -> { need(senc.end, p, ivSize, "样本加密信息截断"); val iv = b.copyOfRange(p, p + ivSize); p += ivSize; iv }
                 constIV.isNotEmpty() -> constIV
                 else -> ByteArray(8)
             }
             val ranges = ArrayList<Pair<Int, Int>>()
             if (useSub) {
+                need(senc.end, p, 2, "样本加密信息截断")
                 val n = u16(b, p); p += 2
                 var clearOff = 0
                 for (j in 0 until n) {
+                    need(senc.end, p, 6, "样本加密信息截断")
                     val clear = u16(b, p); val encLen = u32(b, p + 2).toInt(); p += 6
                     clearOff += clear
                     if (encLen > 0) ranges.add(clearOff to encLen)
@@ -315,37 +344,39 @@ object CENCDecryptor {
         trexSizes: Map<UInt, UInt>, jobs: ArrayList<SampleJob>,
     ) {
         val tfhd = child(b, traf, listOf("tfhd")) ?: return
+        need(tfhd.end, tfhd.body, 8, "分片信息截断")
         val flags = (b.u(tfhd.body + 1) shl 16) or (b.u(tfhd.body + 2) shl 8) or b.u(tfhd.body + 3)
         val trackId = u32(b, tfhd.body + 4)
         val track = tracks[trackId] ?: return
         if (!track.isEncrypted) return
         var p = tfhd.body + 8
         var baseOffset = 0L
-        if (flags and 0x1 != 0) { baseOffset = u64(b, p).toLong(); p += 8 }
-        if (flags and 0x2 != 0) p += 4 // sample_description_index
-        if (flags and 0x8 != 0) p += 4 // default_sample_duration
-        val defaultSize = if (flags and 0x10 != 0) { val s = u32(b, p); p += 4; s } else trexSizes[trackId] ?: track.defaultSampleSize
-        if (flags and 0x20 != 0) p += 4 // default_sample_flags
+        if (flags and 0x1 != 0) { need(tfhd.end, p, 8, "分片信息截断"); baseOffset = u64(b, p).toLong(); p += 8 }
+        if (flags and 0x2 != 0) { need(tfhd.end, p, 4, "分片信息截断"); p += 4 } // sample_description_index
+        if (flags and 0x8 != 0) { need(tfhd.end, p, 4, "分片信息截断"); p += 4 } // default_sample_duration
+        val defaultSize = if (flags and 0x10 != 0) { need(tfhd.end, p, 4, "分片信息截断"); val s = u32(b, p); p += 4; s } else trexSizes[trackId] ?: track.defaultSampleSize
+        if (flags and 0x20 != 0) { need(tfhd.end, p, 4, "分片信息截断"); p += 4 } // default_sample_flags
 
         val offsets = arrayListOf<Long>()
         val sizes = arrayListOf<Int>()
         val base = if (flags and 1 != 0) baseOffset else moof.start.toLong()
         var nextData = base
         for (trun in boxes(b, traf.body, traf.end).filter { it.type == "trun" }) {
+        need(trun.end, trun.body, 8, "分片信息截断")
         val tFlags = (b.u(trun.body + 1) shl 16) or (b.u(trun.body + 2) shl 8) or b.u(trun.body + 3)
         val sampleCount = u32(b, trun.body + 4).toInt()
         var tp = trun.body + 8
         var dataOffset = 0
-        if (tFlags and 0x1 != 0) { dataOffset = u32(b, tp).toInt(); tp += 4 } // signed actually but ok
-        if (tFlags and 0x4 != 0) tp += 4
+        if (tFlags and 0x1 != 0) { need(trun.end, tp, 4, "分片信息截断"); dataOffset = u32(b, tp).toInt(); tp += 4 } // signed actually but ok
+        if (tFlags and 0x4 != 0) { need(trun.end, tp, 4, "分片信息截断"); tp += 4 }
         var current = if (tFlags and 1 != 0) base + dataOffset else nextData
         for (i in 0 until sampleCount) {
-            if (tFlags and 0x100 != 0) tp += 4 // duration
-            val sz = if (tFlags and 0x200 != 0) { val s = u32(b, tp).toInt(); tp += 4; s } else defaultSize.toInt()
+            if (tFlags and 0x100 != 0) { need(trun.end, tp, 4, "分片信息截断"); tp += 4 } // duration
+            val sz = if (tFlags and 0x200 != 0) { need(trun.end, tp, 4, "分片信息截断"); val s = u32(b, tp).toInt(); tp += 4; s } else defaultSize.toInt()
             sizes.add(sz)
             offsets.add(current); current += sz
-            if (tFlags and 0x400 != 0) tp += 4
-            if (tFlags and 0x800 != 0) tp += 4
+            if (tFlags and 0x400 != 0) { need(trun.end, tp, 4, "分片信息截断"); tp += 4 }
+            if (tFlags and 0x800 != 0) { need(trun.end, tp, 4, "分片信息截断"); tp += 4 }
         }
         nextData = current
         }
