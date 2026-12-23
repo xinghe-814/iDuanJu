@@ -73,6 +73,17 @@ class HLSAdFilterTest {
         assertEquals(2, r.removed); assertFalse(r.text.contains("promo.ts"))
     }
 
+    @Test fun repeatedLegitSegmentKeepsFirst() {
+        // F11 regression: a legit segment reused in one episode (static black-field filler /
+        // shared bumper, no ad-like URI) keeps its first occurrence; only the 2nd+ are dropped.
+        // The ad case stays covered by repeatedSegments (promo.ts → both occurrences dropped).
+        val filler = listOf("#EXTINF:3,", "black.ts")
+        val r = HLSAdFilter.filter(pl(segs("main", 0..10) + filler + segs("main", 11..20) + filler + segs("main", 21..30)), base)
+        assertEquals(1, r.removed)
+        assertEquals(1, count(r.text, "black.ts"))
+        assertEquals("black.ts", uris(r.text)[11])
+    }
+
     @Test fun longOrTinyForeignBlocksKept() {
         val long = segs("main", 0..10) + "#EXT-X-DISCONTINUITY" + segs("https://other.example/p2/s", 0..9, 6.0) + "#EXT-X-DISCONTINUITY" + segs("main", 11..20)
         assertEquals(0, HLSAdFilter.filter(pl(long), base).removed)
