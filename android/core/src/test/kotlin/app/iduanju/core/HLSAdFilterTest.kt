@@ -57,6 +57,16 @@ class HLSAdFilterTest {
         assertEquals(0, r.removed); assertEquals(text, r.text)
     }
 
+    @Test fun foreignDirIntroKept() {
+        // P8 regression: a legit intro block on another directory of the same host (e.g. …/intro/…),
+        // 5–30 s, ≤ 10 segments, segment durations matching the main content, no ad-like URI —
+        // old rule 2 deleted it as "foreign"; it must be kept.
+        val body = segs("https://v.example.com/20250101/abc/intro/i", 0..2, 6.0) + "#EXT-X-DISCONTINUITY" + segs("main", 0..29, 6.0)
+        val text = pl(body)
+        val r = HLSAdFilter.filter(text, base)
+        assertEquals(0, r.removed); assertEquals(text, r.text)
+    }
+
     @Test fun repeatedSegments() {
         val ad = listOf("#EXTINF:3,", "https://v.example.com/20250101/abc/1000kb/hls/promo.ts")
         val r = HLSAdFilter.filter(pl(segs("main", 0..10) + ad + segs("main", 11..20) + ad + segs("main", 21..30)), base)
