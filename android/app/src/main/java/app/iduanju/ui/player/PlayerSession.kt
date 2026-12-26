@@ -779,6 +779,7 @@ class PlayerSession internal constructor(
         longVideoPrefetch = null
         if (!isLongVideo || p.live) return
         if (p.uri.startsWith("$CENC_SCHEME://")) return
+        if (!p.uri.startsWith("http", ignoreCase = true) && !(p.hls && p.uri.startsWith("/"))) return
         if (!p.hls && p.kind != MediaKind.Progressive) return
         val budget = PrefetchSettings.budgetBytes(isLongVideo = true, megabytes = IdjApp.instance.settings.longVideoPrefetchMB)
         if (budget <= 0) return
